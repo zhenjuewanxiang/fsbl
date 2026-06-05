@@ -10,10 +10,18 @@
 #include "cvi_spinor.h"
 #include <usb/cv_usb.h>
 
+#define OTA_META_MAGIC "CVIOTA1"
+#define OTA_META_BLOCK_SIZE BLOCK_SIZE
+#ifndef OTA_META_PART_LOADADDR
+/* cv180zb_wevb_0008a_spinor: OTA_META starts at 0x00e00000, load API uses 512B blocks. */
+#define OTA_META_PART_LOADADDR 0x7000
+#endif
+
 struct _macros_misc macros_misc;
 enum CHIP_CLK_MODE chip_clk_mode = CLK_ND;
 #ifdef DOUBLESDK
 char boot_flag_A;
+static char ota_meta_buf[OTA_META_BLOCK_SIZE] __aligned(BLOCK_SIZE);
 #endif
 #ifdef DOUBLESDK
 int init_comm_info(int ret)
@@ -45,6 +53,100 @@ int init_comm_info(int ret)
 	memcpy(transfer_config, &transfer_config_s, sizeof(struct transfer_config_t));
 
 	return ret;
+}
+
+static int ota_meta_match(const char *buf, const char *key)
+{
+	while (*key) {
+		if (*buf++ != *key++)
+			return 0;
+	}
+
+	return 1;
+}
+
+static const char *ota_meta_find_key(const char *buf, const char *key)
+{
+	int i;
+
+	for (i = 0; i < OTA_META_BLOCK_SIZE; i++) {
+		if ((i == 0 || buf[i - 1] == '\n') && ota_meta_match(&buf[i], key))
+			return &buf[i];
+		if (buf[i] == '\0')
+			break;
+	}
+
+	return NULL;
+}
+
+static char ota_meta_read_slot(const char *buf, const char *key, char def)
+{
+	const char *p = ota_meta_find_key(buf, key);
+
+	if (!p)
+		return def;
+
+	p += strlen(key);
+	if (*p == 'A' || *p == 'B')
+		return *p;
+
+	return def;
+}
+
+static unsigned int ota_meta_read_uint(const char *buf, const char *key,
+				       unsigned int def)
+{
+	unsigned int val = 0;
+	const char *p = ota_meta_find_key(buf, key);
+
+	if (!p)
+		return def;
+
+	p += strlen(key);
+	if (*p < '0' || *p > '9')
+		return def;
+
+	while (*p >= '0' && *p <= '9')
+		val = val * 10 + (*p++ - '0');
+
+	return val;
+}
+
+static void select_boot_slot_from_ota_meta(void)
+{
+	int ret;
+	char active = 'A';
+	char pending = 'N';
+	char selected;
+	unsigned int try_count = 0;
+
+	if (p_rom_api_get_boot_src() == BOOT_SRC_USB ||
+	    p_rom_api_get_boot_src() == BOOT_SRC_UART) {
+		boot_flag_A = 0;
+		NOTICE("Download boot source, use default slot path.\n");
+		return;
+	}
+
+	ret = p_rom_api_load_image(ota_meta_buf, OTA_META_PART_LOADADDR,
+				   OTA_META_BLOCK_SIZE, 0);
+	if (ret < 0 || memcmp(ota_meta_buf, OTA_META_MAGIC,
+			      strlen(OTA_META_MAGIC)) != 0) {
+		boot_flag_A = 1;
+		NOTICE("OTA meta invalid, boot slot A.\n");
+		return;
+	}
+
+	active = ota_meta_read_slot(ota_meta_buf, "active=", 'A');
+	pending = ota_meta_read_slot(ota_meta_buf, "pending=", 'N');
+	try_count = ota_meta_read_uint(ota_meta_buf, "try=", 0);
+	selected = active;
+
+	if ((pending == 'A' || pending == 'B') && try_count > 0)
+		selected = pending;
+
+	boot_flag_A = (selected == 'A') ? 1 : 0;
+	NOTICE("OTA meta active=%c pending=%c try=%u, boot slot %c.\n",
+	       active, pending, try_count, selected);
 }
 #endif
 
@@ -180,11 +282,7 @@ void bl2_main(void)
 	INFO("CP_STATE_REG=0x%x\n", mmio_read_32(0x0E000018));
 
 #ifdef DOUBLESDK
-	boot_flag_A = console_getc();
-	if (boot_flag_A == 'A')
-		boot_flag_A = 1;
-	else
-		boot_flag_A = 0;
+	select_boot_slot_from_ota_meta();
 #endif
 	// print_sram_log();
 #ifdef  BOOT_FROM_NOR
